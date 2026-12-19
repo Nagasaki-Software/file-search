@@ -21,7 +21,7 @@ from store import open_index
 from textpreview import TEXT_LIMIT, decode_text
 from title import read_title
 
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.1.1"
 APP_DIR = Path(__file__).resolve().parent
 EXPORT_LIMIT = 100000  # CSV に書き出す最大件数
 
