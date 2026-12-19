@@ -1,0 +1,8 @@
+{
+  "shares": [
+    { "name": "技術", "path": "\\\\fileserver\\技術" },
+    { "name": "総務", "path": "\\\\fileserver\\総務" }
+  ],
+  "port": 8090,
+  "reindex_time": "02:00"
+}

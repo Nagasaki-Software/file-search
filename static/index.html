@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{TITLE}}</title>
+<script>
+  // 前回選んだ明るさを、画面を描く前に当てておく（一瞬白く光るのを防ぐ）
+  try { if (localStorage.getItem("theme") === "dark") document.documentElement.dataset.theme = "dark"; } catch (e) {}
+</script>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div id="app">
+<header>
+  <div class="brand">
+    <div class="brand-mark" aria-hidden="true">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"></circle><path d="M20 20l-4.2-4.2"></path></svg>
+    </div>
+    <h1>{{TITLE}}</h1>
+  </div>
+  <div class="theme" role="group" aria-label="画面の明るさ">
+    <button type="button" data-theme="light" aria-pressed="true">
+      <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"></path></svg>ライト
+    </button>
+    <button type="button" data-theme="dark" aria-pressed="false">
+      <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"></path></svg>ダーク
+    </button>
+  </div>
+</header>
+<section id="controls">
+  <div class="row">
+    <div class="q-wrap">
+      <label class="field field-q">
+        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-4-4"></path></svg>
+        <input id="q" type="search" autocomplete="off" autofocus aria-label="ファイル名で検索" aria-controls="history"
+               placeholder="ファイル名・フォルダ名（スペースで区切ると、全部を含むものに絞り込み）">
+      </label>
+      <ul id="history" class="history" role="listbox" aria-label="最近の検索" hidden></ul>
+    </div>
+    <label class="field field-ext">
+      <span class="field-lbl">拡張子</span>
+      <input id="ext" type="search" autocomplete="off" placeholder="例: dwg pdf">
+    </label>
+  </div>
+  <div class="row"><span class="lbl">種類</span><div id="types" class="chips" role="group" aria-label="種類"></div></div>
+  <div class="row"><span class="lbl">共有</span><div id="shares" class="chips" role="group" aria-label="共有フォルダ"></div></div>
+  <div class="row">
+    <span class="lbl">更新日</span><div id="dates" class="chips" role="group" aria-label="更新日"></div>
+    <span id="range" class="range" hidden>
+      <input id="from" type="date" aria-label="始まりの日"><span>〜</span><input id="to" type="date" aria-label="終わりの日">
+    </span>
+    <button id="dup" class="toggle" type="button" aria-pressed="false">同じ名前があるものだけ</button>
+  </div>
+</section>
+<main>
+  <section id="results">
+    <div class="bar">
+      <span><span id="count">&nbsp;</span><span id="warn"></span></span>
+      <span class="bar-actions">
+        <button id="copy-url" type="button">この検索のURLをコピー</button>
+        <button id="export" type="button">CSVで書き出す</button>
+      </span>
+    </div>
+    <div id="mode" hidden></div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr>
+          <th class="c-icon"></th>
+          <th data-sort="name">名前</th>
+          <th data-sort="path">場所</th>
+          <th class="c-share">共有</th>
+          <th data-sort="mtime" class="c-date">更新日時</th>
+          <th data-sort="size" class="c-size">サイズ</th>
+        </tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+  </section>
+  <aside id="preview">
+    <div id="pv-body" class="pv-msg">ファイルをクリックすると、ここに中身を表示します</div>
+    <dl id="pv-info"></dl>
+    <div id="pv-actions" hidden>
+      <button id="copy-path" type="button">パスをコピー</button>
+      <button id="copy-folder" type="button">フォルダのパスをコピー</button>
+      <button id="open-folder" type="button" hidden></button>
+      <button id="same-name" type="button" hidden></button>
+      <a id="open-tab" target="_blank" rel="noopener">新しいタブで大きく表示</a>
+    </div>
+  </aside>
+</main>
+<footer><span id="status"></span><button id="reindex" type="button">一覧を作り直す</button></footer>
+</div>
+<div id="toast" hidden></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,274 @@
+"""file-search の Web サーバ。"""
+import csv
+import io
+import socket
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import quote
+
+from flask import Flask, Response, jsonify, request, send_file
+from markupsafe import escape
+
+from config import ConfigError, load_config
+from filetypes import TYPE_LABELS, TYPE_ORDER, file_type, icon_of, mime_of, preview_kind
+from indexer import long_path, unc_join
+from reindex import Reindexer
+from search import SearchIndex, date_range
+from store import open_index
+from textpreview import TEXT_LIMIT, decode_text
+from title import read_title
+
+APP_DIR = Path(__file__).resolve().parent
+EXPORT_LIMIT = 100000  # CSV に書き出す最大件数
+
+MSG_STALE = "一覧が更新されました。もう一度検索してください。"
+MSG_NOT_FOUND = "ファイルが見つかりません（一覧の作成後に移動・削除された可能性があります）。"
+MSG_CANNOT_OPEN = "ファイルを開けませんでした。"
+MSG_NO_PREVIEW = "この種類はプレビューできません。"
+MSG_BAD_DATE = "日付の指定が正しくないため、更新日の絞り込みを外しました"
+MSG_NO_FOLDER = "このフォルダは一覧にありません（移動・削除された可能性があります）"
+
+
+def _error(message, status):
+    return jsonify({"error": message}), status
+
+
+def _cell(value):
+    """Excel が数式として動かさないよう、= + - @ タブ 改行 で始まる文字には ' を付ける。"""
+    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + value
+    return value
+
+
+def _fmt_time(mtime):
+    """更新日時を CSV 用の文字にする。Windows で扱えない日時（1970年より前など）は空欄。"""
+    try:
+        return datetime.fromtimestamp(mtime).strftime("%Y/%m/%d %H:%M")
+    except (OSError, OverflowError, ValueError):
+        return ""
+
+
+def create_app(base_dir, config=None, start_background=True):
+    base_dir = Path(base_dir)
+    config = config or load_config(base_dir / "config.json")
+    share_paths = {s.name: s.path for s in config.shares}
+    db_path = base_dir / "data" / "index.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    entries, meta, notice = open_index(db_path)
+    entries = [e for e in entries if e.share in share_paths]  # config から外した共有は出さない
+    # 世代は起動ごとに違う値から始める（再起動後に古い画面の行を取り違えないため）
+    state = {"snap": (int(time.time() * 1000), SearchIndex(entries)), "meta": meta, "notice": notice}
+    swap_lock = threading.Lock()
+
+    def on_done(new_entries, new_meta):
+        new_index = SearchIndex(new_entries)
+        with swap_lock:
+            state["snap"] = (state["snap"][0] + 1, new_index)
+            state["meta"] = new_meta
+            state["notice"] = None
+
+    reindexer = Reindexer(
+        list(config.shares), config.reindex_time, db_path, base_dir / "logs",
+        on_done, lambda: state["snap"][1].entries,
+    )
+
+    if notice:
+        reindexer._write_log([f"[一覧の破損] {notice}"])
+
+    app = Flask(__name__, root_path=str(APP_DIR))
+    app.extensions["file_search"] = {"reindexer": reindexer, "state": state}
+
+    def item_json(index, i):
+        e = index.entries[i]
+        root = share_paths[e.share]
+        return {
+            "id": i,
+            "name": e.name,
+            "folder": unc_join(root, e.rel_dir),
+            "path": unc_join(root, e.rel_dir, e.name),
+            "rel_dir": e.rel_dir,
+            "share": e.share,
+            "is_dir": e.is_dir,
+            "size": None if e.is_dir else e.size,
+            "mtime": e.mtime,
+            "icon": icon_of(e.ext, e.is_dir),
+            "preview": preview_kind(e.ext, e.is_dir),
+            "same_count": index.same_counts[i],
+        }
+
+    def parse_search(a, index):
+        """URL の引数を SearchIndex.search の引数にする。正しくない条件は外して知らせの文を返す。"""
+        warning = None
+        share = a.get("share", "")
+        if share not in share_paths:
+            share = ""  # 設定に無い共有名は「すべて」
+        date_min, date_max, ok = date_range(a.get("date", ""), a.get("from", ""), a.get("to", ""))
+        if not ok:
+            warning = MSG_BAD_DATE
+        folder = None
+        fshare = a.get("fshare", "")
+        if fshare in share_paths:
+            fdir = a.get("fdir", "").strip("\\")
+            folder = (fshare, fdir)
+            if not index.has_folder(fshare, fdir):
+                warning = MSG_NO_FOLDER
+        kwargs = dict(
+            q=a.get("q", ""), exts=a.get("ext", ""), ftype=a.get("type", ""), share=share,
+            sort=a.get("sort", "name"), desc=a.get("order") == "desc",
+            date_min=date_min, date_max=date_max, folder=folder, sub=a.get("sub") == "1",
+            same=a.get("same", ""), dup=a.get("dup") == "1",
+        )
+        return kwargs, warning
+
+    def lookup(gen, i):
+        """(entry, パス) か、エラーの応答を返す。"""
+        cur_gen, index = state["snap"]
+        if gen != cur_gen:
+            return None, _error(MSG_STALE, 409)
+        if not 0 <= i < len(index.entries):
+            return None, _error(MSG_NOT_FOUND, 404)
+        e = index.entries[i]
+        return (e, unc_join(share_paths[e.share], e.rel_dir, e.name)), None
+
+    @app.get("/")
+    def page():
+        html = (APP_DIR / "static" / "index.html").read_text(encoding="utf-8")
+        title = str(escape(read_title(base_dir / "title.txt")))
+        return html.replace("{{TITLE}}", title), 200, {
+            "Content-Type": "text/html; charset=utf-8",
+            "Cache-Control": "no-store",
+        }
+
+    @app.get("/api/health")
+    def health():
+        return {"app": "file-search"}
+
+    @app.get("/api/search")
+    def api_search():
+        gen, index = state["snap"]
+        kwargs, warning = parse_search(request.args, index)
+        total, hits = index.search(**kwargs)
+        return {"gen": gen, "total": total, "items": [item_json(index, i) for i in hits], "warning": warning}
+
+    @app.get("/api/export.csv")
+    def api_export():
+        _, index = state["snap"]  # 書き出しを始めた時点の一覧で最後まで書く
+        kwargs, _ = parse_search(request.args, index)
+        _, hits = index.search(**kwargs, limit=EXPORT_LIMIT)
+
+        def rows():
+            # 全件を一度にメモリへ作らず、1行ずつ送る
+            buf = io.StringIO()
+            w = csv.writer(buf)
+
+            def line(values):
+                buf.seek(0)
+                buf.truncate()
+                w.writerow(values)
+                return buf.getvalue().encode("utf-8")
+
+            yield b"\xef\xbb\xbf" + line(["名前", "フォルダのパス", "フルパス", "共有", "種類", "更新日時", "サイズ（バイト）"])
+            for i in hits:
+                e = index.entries[i]
+                root = share_paths[e.share]
+                yield line([_cell(v) for v in (
+                    e.name, unc_join(root, e.rel_dir), unc_join(root, e.rel_dir, e.name), e.share,
+                    TYPE_LABELS.get(file_type(e.ext, e.is_dir), "その他"),
+                    _fmt_time(e.mtime), "" if e.is_dir else e.size,
+                )])
+
+        name = f"検索結果_{datetime.now():%Y%m%d_%H%M}.csv"
+        return Response(rows(), headers={
+            "Content-Type": "text/csv; charset=utf-8",
+            "Content-Disposition": f"attachment; filename=\"search.csv\"; filename*=UTF-8''{quote(name)}",
+            "Cache-Control": "no-store",
+        })
+
+    @app.get("/api/file/<int:gen>/<int:i>")
+    def api_file(gen, i):
+        found, err = lookup(gen, i)
+        if err:
+            return err
+        e, path = found
+        if preview_kind(e.ext, e.is_dir) is None:
+            return _error(MSG_NO_PREVIEW, 415)
+        try:
+            resp = send_file(long_path(path), mimetype=mime_of(e.ext), conditional=True)
+        except FileNotFoundError:
+            return _error(MSG_NOT_FOUND, 404)
+        except OSError:
+            return _error(MSG_CANNOT_OPEN, 403)
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        if e.ext == "svg":  # SVG の中のスクリプトを動かさない
+            resp.headers["Content-Security-Policy"] = "script-src 'none'"
+        return resp
+
+    @app.get("/api/text/<int:gen>/<int:i>")
+    def api_text(gen, i):
+        found, err = lookup(gen, i)
+        if err:
+            return err
+        e, path = found
+        if preview_kind(e.ext, e.is_dir) != "text":
+            return _error(MSG_NO_PREVIEW, 415)
+        try:
+            with open(long_path(path), "rb") as f:
+                data = f.read(TEXT_LIMIT + 1)
+        except FileNotFoundError:
+            return _error(MSG_NOT_FOUND, 404)
+        except OSError:
+            return _error(MSG_CANNOT_OPEN, 403)
+        text = decode_text(data[:TEXT_LIMIT])
+        if request.args.get("plain"):  # 新しいタブ用：文字コードを直した本文をそのまま返す
+            return text, 200, {"Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff"}
+        return {"text": text, "truncated": len(data) > TEXT_LIMIT}
+
+    @app.get("/api/status")
+    def api_status():
+        _, index = state["snap"]
+        m = state["meta"]
+        return {
+            "built_at": m.get("built_at"),
+            "count": len(index.entries),
+            "failed_shares": m.get("failed_shares", []),
+            "skipped_count": m.get("skipped_count", 0),
+            "running": reindexer.running,
+            "progress": reindexer.progress,
+            "last_error": reindexer.last_error,
+            "notice": state["notice"],
+            "shares": [s.name for s in config.shares],
+            "types": [{"key": k, "label": TYPE_LABELS[k]} for k in TYPE_ORDER],
+        }
+
+    @app.post("/api/reindex")
+    def api_reindex():
+        return {"started": reindexer.start()}
+
+    if start_background:
+        reindexer.start_scheduler()
+        if not db_path.exists():
+            reindexer.start()  # 初回は一覧が無いのですぐ作る
+
+    return app
+
+
+def main():
+    try:
+        config = load_config(APP_DIR / "config.json")
+    except ConfigError as e:
+        print(f"[設定のエラー] {e}")
+        sys.exit(1)
+    from waitress import serve
+
+    app = create_app(APP_DIR, config)
+    (APP_DIR / "server_port.txt").write_text(str(config.port), encoding="ascii")
+    print(f"ファイル検索を起動しました。ほかのPCからは http://{socket.gethostname()}:{config.port} を開いてください。")
+    serve(app, host="0.0.0.0", port=config.port, threads=8)
+
+
+if __name__ == "__main__":
+    main()
