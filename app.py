@@ -21,6 +21,7 @@ from store import open_index
 from textpreview import TEXT_LIMIT, decode_text
 from title import read_title
 
+APP_VERSION = "0.1.0"
 APP_DIR = Path(__file__).resolve().parent
 EXPORT_LIMIT = 100000  # CSV に書き出す最大件数
 
@@ -266,7 +267,7 @@ def main():
 
     app = create_app(APP_DIR, config)
     (APP_DIR / "server_port.txt").write_text(str(config.port), encoding="ascii")
-    print(f"ファイル検索を起動しました。ほかのPCからは http://{socket.gethostname()}:{config.port} を開いてください。")
+    print(f"ファイル検索 {APP_VERSION} を起動しました。ほかのPCからは http://{socket.gethostname()}:{config.port} を開いてください。")
     serve(app, host="0.0.0.0", port=config.port, threads=8)
 
 
