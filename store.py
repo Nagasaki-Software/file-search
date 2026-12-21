@@ -84,7 +84,7 @@ def open_index(db_path):
         except (sqlite3.DatabaseError, ValueError):
             _set_aside(bak)
         else:
-            notice = "一覧のファイルが壊れていたため、予備（ひとつ前の一覧）で表示しています。作り直しが終わると最新になります。"
+            notice = "一覧のファイルが壊れていたため、予備（ひとつ前の一覧）で表示しています。今夜の自動の作り直しで最新になります。"
             return entries, meta, notice if broken else None
     if broken:
         return [], {}, "一覧のファイルが壊れていたため、作り直しています。終わるまで検索結果は出ません。"

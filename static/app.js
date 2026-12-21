@@ -15,6 +15,9 @@ let searchTimer = null;
 let statusTimer = null;
 let lastBuilt;
 let pvToken = 0;
+const PREVIEW_AUTO_LIMIT = 20 * 1024 * 1024; // これより大きい画像・PDF は、ボタンを押したときだけ読む
+const PREVIEW_DELAY = 250; // ↑↓キーで移ったとき、止まってから読むまでの待ち（押しっぱなしで読みに行かない）
+let pvTimer = 0;
 
 const fmtNum = (n) => n.toLocaleString("ja-JP");
 function fmtDate(sec) {
@@ -193,7 +196,7 @@ function renderRows() {
   $("results").querySelector(".table-wrap").scrollTop = 0;
 }
 
-function select(idx) {
+function select(idx, delay = 0) {
   if (idx < 0 || idx >= state.items.length) return;
   const rows = $("rows").children;
   if (state.sel >= 0 && rows[state.sel]) rows[state.sel].classList.remove("sel");
@@ -201,11 +204,30 @@ function select(idx) {
   rows[idx].classList.add("sel");
   rows[idx].scrollIntoView({ block: "nearest" });
   remember(state.q);
-  showPreview(state.items[idx]);
+  schedulePreview(state.items[idx], delay);
 }
 
 // ---- プレビュー ----
+function stopMedia() {
+  // 表示中の動画・音声・画像・PDF の読み込みを打ち切る（ファイルを開いたままにしない）
+  for (const el of $("pv-body").querySelectorAll("video, audio, img, iframe")) {
+    if (el.pause) el.pause();
+    el.removeAttribute("src");
+    if (el.load) el.load();
+  }
+}
+function schedulePreview(it, delay) {
+  clearTimeout(pvTimer);
+  pvToken++; // 前の読み込みの結果は捨てる
+  stopMedia();
+  if (!delay) { showPreview(it); return; }
+  showHeader(it);
+  showMessage("…");
+  pvTimer = setTimeout(() => showPreview(it), delay);
+}
 function clearPreview() {
+  clearTimeout(pvTimer);
+  stopMedia();
   pvToken++;
   const body = $("pv-body");
   body.className = "pv-msg";
@@ -230,11 +252,7 @@ function showInfo(it) {
   $("pv-info").replaceChildren(frag);
 }
 
-async function showPreview(it) {
-  const token = ++pvToken;
-  const body = $("pv-body");
-  body.className = "";
-  body.replaceChildren();
+function showHeader(it) {
   showInfo(it);
   $("pv-actions").hidden = false;
   const of = $("open-folder");
@@ -247,7 +265,32 @@ async function showPreview(it) {
   const tab = $("open-tab");
   tab.hidden = !it.preview;
   tab.href = it.preview ? (it.preview === "text" ? `/api/text/${state.gen}/${it.id}?plain=1` : url) : "#";
+}
+function mediaEl(it, url) {
+  let el;
+  if (it.preview === "image") {
+    el = document.createElement("img");
+    el.alt = it.name;
+    el.addEventListener("error", () => { if (el.isConnected && el.getAttribute("src")) showMessage("ファイルを開けませんでした。"); });
+  } else if (it.preview === "pdf") {
+    el = document.createElement("iframe");
+    el.title = it.name;
+  } else {
+    el = document.createElement(it.preview);
+    el.controls = true;
+    el.preload = "none"; // 再生ボタンを押すまでファイルを読まない
+  }
+  el.src = url;
+  return el;
+}
 
+async function showPreview(it) {
+  const token = ++pvToken;
+  stopMedia();
+  const body = $("pv-body");
+  body.className = "";
+  body.replaceChildren();
+  showHeader(it);
   if (!it.preview) {
     showMessage(it.is_dir ? "フォルダはプレビューできません。" : "この種類はプレビューできません。");
     return;
@@ -264,17 +307,29 @@ async function showPreview(it) {
     body.append(pre);
     return;
   }
-  // 画像・PDF・動画・音声は、先に開けるかどうかだけ確かめてから表示する
-  let head;
-  try { head = await fetch(url, { method: "HEAD" }); } catch (e) { head = { ok: false, status: 0 }; }
+  // 画像・PDF・動画・音声は、ファイルを開かずに大きさと有無だけ確かめてから表示する
+  let r;
+  try { r = await fetch(`/api/check/${state.gen}/${it.id}`); } catch (e) { r = { ok: false, status: 0 }; }
   if (token !== pvToken) return;
-  if (!head.ok) { showMessage(statusMessage(head.status)); return; }
-  let el;
-  if (it.preview === "image") { el = document.createElement("img"); el.alt = it.name; }
-  else if (it.preview === "pdf") { el = document.createElement("iframe"); el.title = it.name; }
-  else { el = document.createElement(it.preview); el.controls = true; el.preload = "metadata"; }
-  el.src = url;
-  body.append(el);
+  if (!r.ok) { showMessage(statusMessage(r.status)); return; }
+  const { size } = await r.json();
+  if (token !== pvToken) return;
+  const url = `/api/file/${state.gen}/${it.id}`;
+  if ((it.preview === "image" || it.preview === "pdf") && size > PREVIEW_AUTO_LIMIT) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "pv-load";
+    b.textContent = `大きいファイルです（${fmtSize(size)}）。表示する`;
+    b.addEventListener("click", () => {
+      if (token !== pvToken) return;
+      body.className = "";
+      body.replaceChildren(mediaEl(it, url));
+    });
+    body.className = "pv-msg";
+    body.replaceChildren(b);
+    return;
+  }
+  body.append(mediaEl(it, url));
 }
 
 // ---- コピー ----
@@ -422,6 +477,9 @@ async function loadStatus(first) {
   if (s.last_error) parts.push("前回の作り直しに失敗しました（記録は logs フォルダ）");
   $("status").textContent = parts.join("　／　");
   $("reindex").disabled = s.running;
+  $("reindex").hidden = !s.can_reindex;
+  $("auto-note").hidden = !!s.can_reindex;
+  $("auto-note").textContent = `一覧は毎晩 ${s.reindex_time} に自動で作り直します`;
   if (lastBuilt !== undefined && s.built_at !== lastBuilt) search(); // 一覧が新しくなったら検索し直す
   lastBuilt = s.built_at;
   scheduleStatus(s.running ? 3000 : 60000);
@@ -465,7 +523,7 @@ document.addEventListener("keydown", (e) => {
   if (!state.items.length) return;
   e.preventDefault();
   const next = state.sel < 0 ? 0 : state.sel + (e.key === "ArrowDown" ? 1 : -1);
-  select(Math.min(state.items.length - 1, Math.max(0, next)));
+  select(Math.min(state.items.length - 1, Math.max(0, next)), PREVIEW_DELAY);
 });
 document.querySelectorAll("th[data-sort]").forEach((th) => th.addEventListener("click", () => {
   if (state.sort === th.dataset.sort) state.desc = !state.desc;
@@ -500,10 +558,12 @@ $("export").addEventListener("click", () => {
   location.href = "/api/export.csv?" + queryParams();
 });
 $("reindex").addEventListener("click", async () => {
+  if (!confirm("一覧の作り直しを始めますか？\n共有フォルダ全体を読むので、終わるまでファイルサーバに負担がかかります。急ぎでなければ、夜中の自動の作り直しを待ってください。")) return;
   $("reindex").disabled = true;
   try {
-    const d = await (await fetch("/api/reindex", { method: "POST" })).json();
-    toast(d.started ? "一覧の作り直しを始めました" : "すでに作り直し中です");
+    const r = await fetch("/api/reindex", { method: "POST" });
+    if (r.status === 403) toast("一覧の作り直しは、サーバPCの画面（localhost）からだけ行えます");
+    else toast((await r.json()).started ? "一覧の作り直しを始めました" : "すでに作り直し中です");
   } catch (e) { toast("サーバーに接続できません"); }
   loadStatus();
 });

@@ -171,3 +171,162 @@ def test_reparse_point_dir_is_listed_but_not_descended(tmp_path, monkeypatch):
     names = {e.name for e in entries}
     assert "図面" in names and "a.dwg" not in names
     assert "営業" in names and "report.TXT" in names
+
+
+def net_error(code):
+    e = OSError(f"winerror {code}")
+    e.winerror = code
+    return e
+
+
+def make_five(root):
+    for n in "ABCDE":
+        (root / n).mkdir(parents=True)
+        (root / n / f"{n}.txt").write_bytes(b"x")
+    return root
+
+
+def test_is_network_error():
+    from indexer import is_network_error
+    assert is_network_error(net_error(64))
+    assert is_network_error(TimeoutError())
+    assert not is_network_error(PermissionError(13, "拒否"))
+    assert not is_network_error(FileNotFoundError(2, "無い"))
+
+
+def test_consecutive_network_errors_abort_share(tmp_path, monkeypatch):
+    root = make_five(tmp_path / "share")
+    real = os.scandir
+
+    calls = {"root": 0}
+
+    def fake(p):
+        if str(p) == str(root):
+            calls["root"] += 1
+            if calls["root"] > 1:  # 走り始めたあとで、ファイルサーバそのものが切れた
+                raise net_error(64)
+        if str(p)[-1] in "ABC":  # 走査は E→D→C→B→A の順。C・B・A で3回続く
+            raise net_error(64)
+        return real(p)
+
+    monkeypatch.setattr(os, "scandir", fake)
+    with pytest.raises(ShareUnreachable) as ei:
+        scan_share(Share("技術", str(root)))
+    assert "接続が切れた" in str(ei.value)
+
+
+def test_isolated_network_errors_do_not_abort(tmp_path, monkeypatch):
+    root = make_five(tmp_path / "share")
+    real = os.scandir
+
+    def fake(p):
+        if str(p)[-1] in "ACE":  # E・C・A は間に D・B の成功をはさむ
+            raise net_error(53)
+        return real(p)
+
+    monkeypatch.setattr(os, "scandir", fake)
+    entries, skipped = scan_share(Share("技術", str(root)))
+    assert len(skipped) == 3
+    assert {"B.txt", "D.txt"} <= {e.name for e in entries}
+
+
+def test_permission_errors_never_abort(tmp_path, monkeypatch):
+    root = make_five(tmp_path / "share")
+    real = os.scandir
+
+    def fake(p):
+        if str(p)[-1] in "ABCDE":
+            raise PermissionError(13, "アクセスが拒否されました")
+        return real(p)
+
+    monkeypatch.setattr(os, "scandir", fake)
+    entries, skipped = scan_share(Share("技術", str(root)))
+    assert len(skipped) == 5
+
+
+def test_build_index_keeps_previous_when_connection_drops(tmp_path, monkeypatch):
+    root = make_five(tmp_path / "share")
+    real = os.scandir
+
+    calls = {"root": 0}
+
+    def fake(p):
+        if str(p) == str(root):
+            calls["root"] += 1
+            if calls["root"] > 1:
+                raise net_error(64)
+        if str(p)[-1] in "ABCDE":
+            raise net_error(64)
+        return real(p)
+
+    monkeypatch.setattr(os, "scandir", fake)
+    old = [Entry("技術", "", "前回.pdf", "pdf", False, 1, 1.0)]
+    entries, meta, log = build_index([Share("技術", str(root))], tmp_path / "i.db", old)
+    assert [e.name for e in entries] == ["前回.pdf"]
+    assert meta["failed_shares"] == ["技術"]
+    assert any("接続が切れた" in line for line in log)
+
+
+def test_default_excludes_are_not_listed_or_entered(tmp_path):
+    root = tmp_path / "share"
+    for d in ["#recycle", "$RECYCLE.BIN", ".snapshot", "@eaDir", "設計"]:
+        (root / d).mkdir(parents=True)
+        (root / d / "中.txt").write_bytes(b"x")
+    entries, skipped = scan_share(Share("技術", str(root)))
+    names = {e.name for e in entries}
+    assert names == {"設計", "中.txt"}
+    assert all(e.rel_dir == "設計" for e in entries if e.name == "中.txt")
+
+
+def test_excluded_name_as_file_is_kept(tmp_path):
+    root = tmp_path / "share"
+    root.mkdir()
+    (root / ".snapshot").write_bytes(b"x")  # ファイルは除外しない
+    entries, _ = scan_share(Share("技術", str(root)))
+    assert [e.name for e in entries] == [".snapshot"]
+
+
+def test_extra_excludes(tmp_path):
+    from indexer import make_excludes
+    root = tmp_path / "share"
+    (root / "古い資料").mkdir(parents=True)
+    (root / "古い資料" / "a.txt").write_bytes(b"x")
+    entries, _ = scan_share(Share("技術", str(root)), excludes=make_excludes(["古い資料"]))
+    assert entries == []
+    assert "#recycle" in make_excludes(["古い資料"])
+
+
+def test_depth_limit(tmp_path, monkeypatch):
+    import indexer
+    monkeypatch.setattr(indexer, "MAX_DEPTH", 2)
+    root = tmp_path / "share"
+    (root / "a" / "b" / "c").mkdir(parents=True)
+    (root / "a" / "b" / "c" / "d.txt").write_bytes(b"x")
+    entries, skipped = scan_share(Share("技術", str(root)))
+    names = {e.name for e in entries}
+    assert names == {"a", "b", "c"}  # c は載るが中には入らない
+    assert len(skipped) == 1 and "深さの上限" in skipped[0][1]
+
+
+def test_build_index_passes_excludes(tmp_path):
+    from indexer import make_excludes
+    root = tmp_path / "share"
+    (root / "除外").mkdir(parents=True)
+    (root / "残す.txt").write_bytes(b"x")
+    entries, _, _ = build_index([Share("技術", str(root))], tmp_path / "i.db", [], excludes=make_excludes(["除外"]))
+    assert [e.name for e in entries] == ["残す.txt"]
+
+
+def test_dead_sibling_links_with_live_root_do_not_abort(tmp_path, monkeypatch):
+    root = make_five(tmp_path / "share")
+    real = os.scandir
+
+    def fake(p):
+        if str(p)[-1] in "ABC":  # 使われなくなったリンク先が3つ並んでいる。入口は読める
+            raise net_error(53)
+        return real(p)
+
+    monkeypatch.setattr(os, "scandir", fake)
+    entries, skipped = scan_share(Share("技術", str(root)))
+    assert len(skipped) == 3
+    assert {"D.txt", "E.txt"} <= {e.name for e in entries}

@@ -1,6 +1,7 @@
 """file-search の Web サーバ。"""
 import csv
 import io
+import os
 import socket
 import sys
 import threading
@@ -14,14 +15,14 @@ from markupsafe import escape
 
 from config import ConfigError, load_config
 from filetypes import TYPE_LABELS, TYPE_ORDER, file_type, icon_of, mime_of, preview_kind
-from indexer import long_path, unc_join
+from indexer import long_path, make_excludes, unc_join
 from reindex import Reindexer
 from search import SearchIndex, date_range
 from store import open_index
 from textpreview import TEXT_LIMIT, decode_text
 from title import read_title
 
-APP_VERSION = "0.1.1"
+APP_VERSION = "0.2.0"
 APP_DIR = Path(__file__).resolve().parent
 EXPORT_LIMIT = 100000  # CSV に書き出す最大件数
 
@@ -31,10 +32,20 @@ MSG_CANNOT_OPEN = "ファイルを開けませんでした。"
 MSG_NO_PREVIEW = "この種類はプレビューできません。"
 MSG_BAD_DATE = "日付の指定が正しくないため、更新日の絞り込みを外しました"
 MSG_NO_FOLDER = "このフォルダは一覧にありません（移動・削除された可能性があります）"
+MSG_REINDEX_LOCAL_ONLY = (
+    "一覧の作り直しは、サーバPCで開いた画面（アドレスが localhost のもの）からだけ行えます。"
+    "一覧は毎晩決まった時刻に自動で作り直します。"
+)
+LOCAL_ADDRS = {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
+SERVER_THREADS = 16  # 動画を見ている人がいても検索が待たされにくいよう、少し多めにする
 
 
 def _error(message, status):
     return jsonify({"error": message}), status
+
+
+def _is_local():
+    return request.remote_addr in LOCAL_ADDRS
 
 
 def _cell(value):
@@ -50,6 +61,11 @@ def _fmt_time(mtime):
         return datetime.fromtimestamp(mtime).strftime("%Y/%m/%d %H:%M")
     except (OSError, OverflowError, ValueError):
         return ""
+
+
+def _should_build_now(db_path):
+    """一覧も予備も無いときだけ、起動してすぐ作る。予備で表示できるなら、夜の自動の作り直しを待つ。"""
+    return not db_path.exists() and not db_path.with_name(db_path.name + ".bak").exists()
 
 
 def create_app(base_dir, config=None, start_background=True):
@@ -75,6 +91,8 @@ def create_app(base_dir, config=None, start_background=True):
     reindexer = Reindexer(
         list(config.shares), config.reindex_time, db_path, base_dir / "logs",
         on_done, lambda: state["snap"][1].entries,
+        make_excludes(config.exclude),
+        lambda: state["meta"].get("built_at"),
     )
 
     if notice:
@@ -189,6 +207,23 @@ def create_app(base_dir, config=None, start_background=True):
             "Cache-Control": "no-store",
         })
 
+    @app.get("/api/check/<int:gen>/<int:i>")
+    def api_check(gen, i):
+        """プレビューの前の確かめ。ファイルを開かず（ほかの人の削除・改名を邪魔しない）、大きさだけ返す。"""
+        found, err = lookup(gen, i)
+        if err:
+            return err
+        e, path = found
+        if preview_kind(e.ext, e.is_dir) is None:
+            return _error(MSG_NO_PREVIEW, 415)
+        try:
+            st = os.stat(long_path(path))
+        except FileNotFoundError:
+            return _error(MSG_NOT_FOUND, 404)
+        except OSError:
+            return _error(MSG_CANNOT_OPEN, 403)
+        return {"size": st.st_size}
+
     @app.get("/api/file/<int:gen>/<int:i>")
     def api_file(gen, i):
         found, err = lookup(gen, i)
@@ -243,16 +278,20 @@ def create_app(base_dir, config=None, start_background=True):
             "notice": state["notice"],
             "shares": [s.name for s in config.shares],
             "types": [{"key": k, "label": TYPE_LABELS[k]} for k in TYPE_ORDER],
+            "can_reindex": _is_local(),
+            "reindex_time": config.reindex_time,
         }
 
     @app.post("/api/reindex")
     def api_reindex():
+        if not _is_local():  # 昼間にほかのPCから押されて、ファイルサーバ全体を読みに行かないように
+            return _error(MSG_REINDEX_LOCAL_ONLY, 403)
         return {"started": reindexer.start()}
 
     if start_background:
         reindexer.start_scheduler()
-        if not db_path.exists():
-            reindexer.start()  # 初回は一覧が無いのですぐ作る
+        if _should_build_now(db_path):
+            reindexer.start()  # 初回（一覧も予備も無い）だけすぐ作る
 
     return app
 
@@ -268,7 +307,7 @@ def main():
     app = create_app(APP_DIR, config)
     (APP_DIR / "server_port.txt").write_text(str(config.port), encoding="ascii")
     print(f"ファイル検索 {APP_VERSION} を起動しました。ほかのPCからは http://{socket.gethostname()}:{config.port} を開いてください。")
-    serve(app, host="0.0.0.0", port=config.port, threads=8)
+    serve(app, host="0.0.0.0", port=config.port, threads=SERVER_THREADS)
 
 
 if __name__ == "__main__":

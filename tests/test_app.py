@@ -319,3 +319,70 @@ def test_cell_guards_tab_and_cr():
     assert app_module._cell("\r=1") == "'\r=1"
     assert app_module._cell("普通.txt") == "普通.txt"
     assert app_module._cell(12) == 12
+
+
+def test_should_build_now(tmp_path):
+    db = tmp_path / "index.db"
+    assert app_module._should_build_now(db) is True          # 初めて
+    (tmp_path / "index.db.bak").write_bytes(b"")
+    assert app_module._should_build_now(db) is False         # 予備で表示できる → 夜まで待つ
+    (tmp_path / "index.db.bak").unlink()
+    db.write_bytes(b"")
+    assert app_module._should_build_now(db) is False         # 一覧がある
+
+
+LAN = {"REMOTE_ADDR": "192.168.1.20"}
+
+
+def test_reindex_rejected_from_lan(env):
+    client, *_ = env
+    r = client.post("/api/reindex", environ_base=LAN)
+    assert r.status_code == 403
+    assert "localhost" in r.get_json()["error"]
+    assert client.application.extensions["file_search"]["reindexer"].running is False
+
+
+def test_reindex_allowed_from_ipv6_loopback(env):
+    client, *_ = env
+    r = client.post("/api/reindex", environ_base={"REMOTE_ADDR": "::1"})
+    assert r.get_json() == {"started": True}
+    client.application.extensions["file_search"]["reindexer"].join(10)
+
+
+def test_status_can_reindex(env):
+    client, *_ = env
+    assert client.get("/api/status").get_json()["can_reindex"] is True   # テストの相手は 127.0.0.1
+    s = client.get("/api/status", environ_base=LAN).get_json()
+    assert s["can_reindex"] is False
+    assert s["reindex_time"] == "02:00"
+
+
+def test_server_threads():
+    assert app_module.SERVER_THREADS == 16
+
+
+def test_check_returns_size(env):
+    client, *_ = env
+    gen, item = find(client, "見積書.pdf")
+    r = client.get(f"/api/check/{gen}/{item['id']}")
+    assert r.status_code == 200 and r.get_json() == {"size": len(b"%PDF-1.4 test")}
+
+
+def test_check_stale_generation_is_409(env):
+    client, *_ = env
+    gen, item = find(client, "見積書.pdf")
+    assert client.get(f"/api/check/{gen + 1}/{item['id']}").status_code == 409
+
+
+def test_check_deleted_file_is_404(env):
+    client, root, *_ = env
+    gen, item = find(client, "見積書.pdf")
+    (root / "営業" / "見積書.pdf").unlink()
+    r = client.get(f"/api/check/{gen}/{item['id']}")
+    assert r.status_code == 404 and "見つかりません" in r.get_json()["error"]
+
+
+def test_check_not_previewable_is_415(env):
+    client, *_ = env
+    gen, item = find(client, "図面.dwg")
+    assert client.get(f"/api/check/{gen}/{item['id']}").status_code == 415

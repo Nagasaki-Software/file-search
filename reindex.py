@@ -1,26 +1,32 @@
 """一覧の作り直しを1つずつ実行し、毎日決まった時刻にも実行する。"""
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
-from indexer import build_index
+from indexer import DEFAULT_EXCLUDES, build_index
+
+
+CATCH_UP = timedelta(hours=4)  # 時刻を逃しても、この間なら追いかけて実行する（既定 02:00 なら 06:00 まで）
 
 
 class Reindexer:
-    def __init__(self, shares, reindex_time, db_path, log_dir, on_done, get_previous):
+    def __init__(self, shares, reindex_time, db_path, log_dir, on_done, get_previous, excludes=DEFAULT_EXCLUDES,
+                 get_built_at=lambda: None):
         self.shares = shares
         self.reindex_time = reindex_time
         self.db_path = Path(db_path)
         self.log_dir = Path(log_dir)
         self.on_done = on_done
         self.get_previous = get_previous
+        self.excludes = excludes
+        self.get_built_at = get_built_at
         self.running = False
         self.progress = 0
         self.last_error = None
         self._lock = threading.Lock()
         self._thread = None
-        self._last_auto_date = None
+        self._last_slot = None
 
     def start(self):
         with self._lock:
@@ -42,7 +48,7 @@ class Reindexer:
     def _run(self):
         try:
             entries, meta, log = build_index(
-                self.shares, self.db_path, self.get_previous(), on_progress=self._set_progress
+                self.shares, self.db_path, self.get_previous(), on_progress=self._set_progress, excludes=self.excludes
             )
             self.on_done(entries, meta)
             self.last_error = None
@@ -65,14 +71,28 @@ class Reindexer:
             pass
 
     def tick(self, now):
-        if now.strftime("%H:%M") == self.reindex_time and self._last_auto_date != now.date():
-            self._last_auto_date = now.date()
-            self.start()
+        h, m = map(int, self.reindex_time.split(":"))
+        slot = now.replace(hour=h, minute=m, second=0, microsecond=0)
+        if slot > now:
+            slot -= timedelta(days=1)
+        if now - slot >= CATCH_UP or self._last_slot == slot:
+            return
+        self._last_slot = slot
+        built = self.get_built_at()
+        if built and datetime.fromisoformat(built) >= slot:
+            return  # その回の一覧はもうある（作り直しのあとで再起動した）。同じ晩に2度読まない
+        self.start()
+
+    def _safe_tick(self, now):
+        try:
+            self.tick(now)
+        except Exception as e:  # 確かめる処理が止まると、夜の作り直しが黙って止まり続けるため
+            self._write_log([f"[失敗] 自動の作り直しの時刻の確認でエラー: {type(e).__name__}: {e}"])
 
     def start_scheduler(self):
         def loop():
             while True:
-                self.tick(datetime.now())
+                self._safe_tick(datetime.now())
                 time.sleep(20)
 
         threading.Thread(target=loop, daemon=True).start()

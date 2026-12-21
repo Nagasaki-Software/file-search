@@ -78,3 +78,21 @@ def test_bad_time(tmp_path, t):
     d["reindex_time"] = t
     with pytest.raises(ConfigError, match="reindex_time"):
         load_config(write(tmp_path, d))
+
+
+def test_exclude_default_empty(tmp_path):
+    assert load_config(write(tmp_path, valid())).exclude == ()
+
+
+def test_exclude_list(tmp_path):
+    d = valid()
+    d["exclude"] = ["古い資料", " 退避 "]
+    assert load_config(write(tmp_path, d)).exclude == ("古い資料", "退避")
+
+
+@pytest.mark.parametrize("bad", ["古い資料", [""], [1], {"a": 1}])
+def test_exclude_bad(tmp_path, bad):
+    d = valid()
+    d["exclude"] = bad
+    with pytest.raises(ConfigError, match="exclude"):
+        load_config(write(tmp_path, d))

@@ -20,6 +20,7 @@ class Config:
     shares: tuple
     port: int
     reindex_time: str
+    exclude: tuple = ()
 
 
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
@@ -63,4 +64,8 @@ def load_config(path):
     if not isinstance(t, str) or not _TIME_RE.match(t):
         raise ConfigError('reindex_time は "02:00" のように 24時間表記の 時:分 で書いてください。')
 
-    return Config(tuple(shares), port, t)
+    ex = data.get("exclude", [])
+    if not isinstance(ex, list) or not all(isinstance(x, str) and x.strip() for x in ex):
+        raise ConfigError('exclude は ["古い資料", "退避"] のように、除外するフォルダ名の一覧で書いてください。')
+
+    return Config(tuple(shares), port, t, tuple(x.strip() for x in ex))

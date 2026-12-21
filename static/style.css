@@ -236,6 +236,12 @@ footer button {
 }
 footer button:hover { background: var(--hover); }
 footer button:disabled { opacity: 0.5; cursor: default; }
+#auto-note { color: var(--muted); }
+.pv-load {
+  height: 44px; padding: 0 20px; border-radius: 8px; font-size: 13px;
+  border: 1px solid var(--border); background: var(--surface); color: var(--text);
+}
+.pv-load:hover { background: var(--hover); }
 
 /* 幅が狭い画面：プレビューを表の下に移し、表に幅をゆずる（ページ全体を縦に動かして見る） */
 @media (max-width: 899px) {
