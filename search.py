@@ -6,11 +6,19 @@ from datetime import datetime, timedelta
 from filetypes import file_type, normalize_ext
 
 LIMIT = 500
+MAX_QUERY = 500  # 検索欄・拡張子欄の文字数の上限（ファイル名の上限 255 文字より長くしておく）
+MAX_TERMS = 20  # 1回の検索で探す言葉の数の上限。多すぎる言葉で、ほかの人の検索を待たせないため
 _PRESET_DAYS = {"7d": 7, "30d": 30, "1y": 365}
 
 
 def norm(s):
     return unicodedata.normalize("NFKC", s).casefold()
+
+
+def split_terms(q):
+    """検索欄の文を (探す言葉, 多すぎて切り捨てたか) にする。"""
+    terms = list(dict.fromkeys(norm(q[:MAX_QUERY]).split()))
+    return terms[:MAX_TERMS], len(q) > MAX_QUERY or len(terms) > MAX_TERMS
 
 
 def date_range(kind, date_from="", date_to="", now=None):
@@ -57,8 +65,8 @@ class SearchIndex:
 
     def search(self, q="", exts="", ftype="", share="", sort="name", desc=False, limit=LIMIT,
                date_min=None, date_max=None, folder=None, sub=False, same="", dup=False):
-        terms = norm(q).split()
-        ext_set = {normalize_ext(x) for x in norm(exts).split()} - {""}
+        terms, _ = split_terms(q)
+        ext_set = {normalize_ext(x) for x in norm(exts[:MAX_QUERY]).split()} - {""}
         order = self._orders.get(sort, self._orders["name"])
         names = self._names
         cand = order[::-1] if desc else order

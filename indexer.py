@@ -47,6 +47,49 @@ def unc_join(root, rel_dir, name=""):
     return _SEP.join([root] + [x for x in (rel_dir, name) if x])
 
 
+def leaves_share(root, rel_dir, name):
+    """一覧を作ったあとにリンクへ差し替わり、共有の外を指しているか。"""
+    path = root
+    for part in rel_dir.split(_SEP) if rel_dir else []:
+        path = unc_join(path, part)
+        if _is_link(path):
+            return True  # リンクのフォルダには入らずに一覧を作るので、途中にあれば差し替わっている
+    path = unc_join(path, name)
+    if not _is_link(path):
+        return False
+    try:
+        target = _plain(os.path.realpath(long_path(path), strict=True))
+        top = _plain(os.path.realpath(long_path(root), strict=True)).rstrip(_SEP) + _SEP
+    except OSError:
+        return True
+    return not target.startswith(top)
+
+
+def _is_link(path):
+    # OneDrive などの印（ほかの種類の再解析ポイント）はリンクではないので、種類まで見る
+    try:
+        tag = os.lstat(long_path(path)).st_reparse_tag
+    except OSError:
+        return False  # 無くなった・読めないときは、開くときのエラーに任せる
+    return tag in (stat.IO_REPARSE_TAG_SYMLINK, stat.IO_REPARSE_TAG_MOUNT_POINT)
+
+
+def _plain(path):
+    """long_path が付けた印を外して、場所を比べられる形にする。"""
+    if path.startswith("\\\\?\\UNC\\"):
+        path = "\\\\" + path[8:]
+    return os.path.normcase(path.removeprefix("\\\\?\\"))
+
+
+def _has_broken_char(name):
+    """文字として正しくない名前か。一覧にも記録にも書けず、作り直し全体が止まるため。"""
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return True
+    return False
+
+
 def _root_alive(share):
     try:
         with os.scandir(long_path(share.path)) as it:
@@ -85,6 +128,10 @@ def scan_share(share, on_progress=None, excludes=DEFAULT_EXCLUDES):
         net_errors = 0
         depth = rel.count(_SEP) + 1 if rel else 0
         for de in items:
+            if _has_broken_char(de.name):
+                shown = de.name.encode("utf-8", "backslashreplace").decode("utf-8")
+                skipped.append((unc_join(share.path, rel, shown), "名前に壊れた文字があるため一覧に入れませんでした"))
+                continue
             try:
                 is_dir = de.is_dir(follow_symlinks=False)
                 st = de.stat(follow_symlinks=False)

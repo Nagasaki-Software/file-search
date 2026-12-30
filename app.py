@@ -1,6 +1,7 @@
 """file-search の Web サーバ。"""
 import csv
 import io
+import ipaddress
 import os
 import socket
 import sys
@@ -8,21 +9,21 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from flask import Flask, Response, jsonify, request, send_file
 from markupsafe import escape
 
 from config import ConfigError, load_config
 from filetypes import TYPE_LABELS, TYPE_ORDER, file_type, icon_of, mime_of, preview_kind
-from indexer import long_path, make_excludes, unc_join
+from indexer import leaves_share, long_path, make_excludes, unc_join
 from reindex import Reindexer
-from search import SearchIndex, date_range
+from search import MAX_QUERY, MAX_TERMS, SearchIndex, date_range, split_terms
 from store import open_index
 from textpreview import TEXT_LIMIT, decode_text
 from title import read_title
 
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.2.1"
 APP_DIR = Path(__file__).resolve().parent
 EXPORT_LIMIT = 100000  # CSV に書き出す最大件数
 
@@ -36,6 +37,14 @@ MSG_REINDEX_LOCAL_ONLY = (
     "一覧の作り直しは、サーバPCで開いた画面（アドレスが localhost のもの）からだけ行えます。"
     "一覧は毎晩決まった時刻に自動で作り直します。"
 )
+MSG_LONG_QUERY = f"検索の言葉が多すぎるため、一部だけで探しました（{MAX_TERMS}語・{MAX_QUERY}文字まで）"
+MSG_NOT_OWN_SCREEN = "この画面からは始められません。画面を再読み込みしてから、もう一度押してください。"
+MSG_BAD_HOST = (
+    "このアドレスでは開けません。http://サーバPCの名前:ポート番号 か、IPアドレスで開いてください。\n"
+    "ほかの名前で開きたいときは、サーバPCの config.json の hosts にその名前を書いて、アプリを起動し直してください。"
+)
+SVG_CSP = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; sandbox; "
+FRAME_CSP = "frame-ancestors 'self'"  # ほかのサイトの画面に埋め込ませない
 LOCAL_ADDRS = {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
 SERVER_THREADS = 16  # 動画を見ている人がいても検索が待たされにくいよう、少し多めにする
 
@@ -46,6 +55,34 @@ def _error(message, status):
 
 def _is_local():
     return request.remote_addr in LOCAL_ADDRS
+
+
+def _host_key(name):
+    """名前を比べる形にする。日本語の名前は、ブラウザが送る形（xn--…）にそろえる。"""
+    name = name.strip().rstrip(".").lower()
+    try:
+        return name.encode("idna").decode("ascii")
+    except UnicodeError:
+        return name
+
+
+def _own_hosts(extra):
+    pc = socket.gethostname()
+    names = {"localhost", pc, pc + ".local", socket.getfqdn(), os.environ.get("COMPUTERNAME", ""), *extra}
+    return {_host_key(n) for n in names} - {""}
+
+
+def _host_allowed(header, own_hosts):
+    """悪意のあるサイトが、自分の名前の行き先をこのPCに変えて中身を読むのを防ぐ。IPアドレスではこの手口は使えない。"""
+    try:
+        host = urlsplit("//" + header).hostname or ""
+    except ValueError:
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return _host_key(host) in own_hosts
 
 
 def _cell(value):
@@ -100,6 +137,19 @@ def create_app(base_dir, config=None, start_background=True):
 
     app = Flask(__name__, root_path=str(APP_DIR))
     app.extensions["file_search"] = {"reindexer": reindexer, "state": state}
+    own_hosts = _own_hosts(config.hosts)
+
+    @app.before_request
+    def check_host():
+        if not _host_allowed(request.environ.get("HTTP_HOST", ""), own_hosts):
+            return Response(MSG_BAD_HOST, 403, content_type="text/plain; charset=utf-8")
+
+    @app.after_request
+    def add_headers(resp):
+        resp.headers.setdefault("Content-Security-Policy", FRAME_CSP)
+        resp.headers["X-Frame-Options"] = "SAMEORIGIN"
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        return resp
 
     def item_json(index, i):
         e = index.entries[i]
@@ -122,6 +172,9 @@ def create_app(base_dir, config=None, start_background=True):
     def parse_search(a, index):
         """URL の引数を SearchIndex.search の引数にする。正しくない条件は外して知らせの文を返す。"""
         warning = None
+        q, exts = a.get("q", ""), a.get("ext", "")
+        if split_terms(q)[1] or len(exts) > MAX_QUERY:
+            warning = MSG_LONG_QUERY
         share = a.get("share", "")
         if share not in share_paths:
             share = ""  # 設定に無い共有名は「すべて」
@@ -136,7 +189,7 @@ def create_app(base_dir, config=None, start_background=True):
             if not index.has_folder(fshare, fdir):
                 warning = MSG_NO_FOLDER
         kwargs = dict(
-            q=a.get("q", ""), exts=a.get("ext", ""), ftype=a.get("type", ""), share=share,
+            q=q, exts=exts, ftype=a.get("type", ""), share=share,
             sort=a.get("sort", "name"), desc=a.get("order") == "desc",
             date_min=date_min, date_max=date_max, folder=folder, sub=a.get("sub") == "1",
             same=a.get("same", ""), dup=a.get("dup") == "1",
@@ -151,7 +204,10 @@ def create_app(base_dir, config=None, start_background=True):
         if not 0 <= i < len(index.entries):
             return None, _error(MSG_NOT_FOUND, 404)
         e = index.entries[i]
-        return (e, unc_join(share_paths[e.share], e.rel_dir, e.name)), None
+        root = share_paths[e.share]
+        if leaves_share(root, e.rel_dir, e.name):
+            return None, _error(MSG_CANNOT_OPEN, 403)
+        return (e, unc_join(root, e.rel_dir, e.name)), None
 
     @app.get("/")
     def page():
@@ -238,9 +294,8 @@ def create_app(base_dir, config=None, start_background=True):
             return _error(MSG_NOT_FOUND, 404)
         except OSError:
             return _error(MSG_CANNOT_OPEN, 403)
-        resp.headers["X-Content-Type-Options"] = "nosniff"
-        if e.ext == "svg":  # SVG の中のスクリプトを動かさない
-            resp.headers["Content-Security-Policy"] = "script-src 'none'"
+        if e.ext == "svg":  # SVG の中のスクリプトを動かさず、外部とも通信させない
+            resp.headers["Content-Security-Policy"] = SVG_CSP + FRAME_CSP
         return resp
 
     @app.get("/api/text/<int:gen>/<int:i>")
@@ -260,7 +315,7 @@ def create_app(base_dir, config=None, start_background=True):
             return _error(MSG_CANNOT_OPEN, 403)
         text = decode_text(data[:TEXT_LIMIT])
         if request.args.get("plain"):  # 新しいタブ用：文字コードを直した本文をそのまま返す
-            return text, 200, {"Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff"}
+            return text, 200, {"Content-Type": "text/plain; charset=utf-8"}
         return {"text": text, "truncated": len(data) > TEXT_LIMIT}
 
     @app.get("/api/status")
@@ -274,7 +329,7 @@ def create_app(base_dir, config=None, start_background=True):
             "skipped_count": m.get("skipped_count", 0),
             "running": reindexer.running,
             "progress": reindexer.progress,
-            "last_error": reindexer.last_error,
+            "last_error": bool(reindexer.last_error),  # くわしい内容は logs にだけ残す
             "notice": state["notice"],
             "shares": [s.name for s in config.shares],
             "types": [{"key": k, "label": TYPE_LABELS[k]} for k in TYPE_ORDER],
@@ -286,6 +341,8 @@ def create_app(base_dir, config=None, start_background=True):
     def api_reindex():
         if not _is_local():  # 昼間にほかのPCから押されて、ファイルサーバ全体を読みに行かないように
             return _error(MSG_REINDEX_LOCAL_ONLY, 403)
+        if request.headers.get("X-File-Search") != "1":  # ほかのサイトのページは、この印を付けて送れない
+            return _error(MSG_NOT_OWN_SCREEN, 403)
         return {"started": reindexer.start()}
 
     if start_background:

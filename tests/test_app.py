@@ -10,6 +10,8 @@ from app import create_app
 import app as app_module
 from config import Config, Share
 
+PANEL = {"X-File-Search": "1"}  # 自分の画面が作り直しのときに付ける印
+
 
 @pytest.fixture
 def env(tmp_path):
@@ -40,7 +42,7 @@ def find(client, name):
 
 
 def reindex(client):
-    client.post("/api/reindex")
+    client.post("/api/reindex", headers=PANEL)
     client.application.extensions["file_search"]["reindexer"].join(10)
 
 
@@ -157,13 +159,13 @@ def test_status_and_reindex(env):
     assert s["shares"] == ["技術"]
     assert s["types"][0] == {"key": "folder", "label": "フォルダ"}
     assert s["running"] is False and s["failed_shares"] == [] and s["built_at"]
-    assert client.post("/api/reindex").get_json() == {"started": True}
+    assert client.post("/api/reindex", headers=PANEL).get_json() == {"started": True}
 
 
 def test_generation_increases_after_reindex(env):
     client, *_ = env
     gen1, _ = find(client, "見積書.pdf")
-    client.post("/api/reindex")
+    client.post("/api/reindex", headers=PANEL)
     client.application.extensions["file_search"]["reindexer"].join(10)
     gen2, _ = find(client, "見積書.pdf")
     assert gen2 == gen1 + 1
@@ -205,7 +207,7 @@ def test_text_plain_cp932(env):
 
 def test_broken_index_starts_with_backup(env):
     client, root, base, config = env
-    client.post("/api/reindex")
+    client.post("/api/reindex", headers=PANEL)
     client.application.extensions["file_search"]["reindexer"].join(10)
     (base / "data" / "index.db").write_bytes(b"broken")
     app2 = create_app(base, config, start_background=False)
@@ -336,7 +338,7 @@ LAN = {"REMOTE_ADDR": "192.168.1.20"}
 
 def test_reindex_rejected_from_lan(env):
     client, *_ = env
-    r = client.post("/api/reindex", environ_base=LAN)
+    r = client.post("/api/reindex", headers=PANEL, environ_base=LAN)
     assert r.status_code == 403
     assert "localhost" in r.get_json()["error"]
     assert client.application.extensions["file_search"]["reindexer"].running is False
@@ -344,7 +346,7 @@ def test_reindex_rejected_from_lan(env):
 
 def test_reindex_allowed_from_ipv6_loopback(env):
     client, *_ = env
-    r = client.post("/api/reindex", environ_base={"REMOTE_ADDR": "::1"})
+    r = client.post("/api/reindex", headers=PANEL, environ_base={"REMOTE_ADDR": "::1"})
     assert r.get_json() == {"started": True}
     client.application.extensions["file_search"]["reindexer"].join(10)
 

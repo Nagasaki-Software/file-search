@@ -21,9 +21,11 @@ class Config:
     port: int
     reindex_time: str
     exclude: tuple = ()
+    hosts: tuple = ()
 
 
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+_HOST_RE = re.compile(r"^[^\s:/\\]+$")
 
 
 def load_config(path):
@@ -68,4 +70,8 @@ def load_config(path):
     if not isinstance(ex, list) or not all(isinstance(x, str) and x.strip() for x in ex):
         raise ConfigError('exclude は ["古い資料", "退避"] のように、除外するフォルダ名の一覧で書いてください。')
 
-    return Config(tuple(shares), port, t, tuple(x.strip() for x in ex))
+    hosts = data.get("hosts", [])
+    if not isinstance(hosts, list) or not all(isinstance(x, str) and _HOST_RE.match(x.strip()) for x in hosts):
+        raise ConfigError('hosts は ["files.example.local"] のように、名前だけの一覧で書いてください（http:// やポート番号は書きません）。')
+
+    return Config(tuple(shares), port, t, tuple(x.strip() for x in ex), tuple(x.strip() for x in hosts))

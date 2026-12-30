@@ -561,7 +561,7 @@ $("reindex").addEventListener("click", async () => {
   if (!confirm("一覧の作り直しを始めますか？\n共有フォルダ全体を読むので、終わるまでファイルサーバに負担がかかります。急ぎでなければ、夜中の自動の作り直しを待ってください。")) return;
   $("reindex").disabled = true;
   try {
-    const r = await fetch("/api/reindex", { method: "POST" });
+    const r = await fetch("/api/reindex", { method: "POST", headers: { "X-File-Search": "1" } });
     if (r.status === 403) toast("一覧の作り直しは、サーバPCの画面（localhost）からだけ行えます");
     else toast((await r.json()).started ? "一覧の作り直しを始めました" : "すでに作り直し中です");
   } catch (e) { toast("サーバーに接続できません"); }
